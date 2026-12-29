@@ -16,6 +16,11 @@ on:
         required: false
         type: string
 
+# Serialize all dataset publishers, including manual fills and refreshes.
+concurrency:
+  group: sc-s3-publisher
+  cancel-in-progress: false
+
 env:
   AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
 

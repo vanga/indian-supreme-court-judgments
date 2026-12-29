@@ -8,6 +8,7 @@ import tempfile
 from typing import Dict, Optional
 
 import boto3
+from botocore.exceptions import ClientError
 import lxml.html as LH
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -18,7 +19,14 @@ logger = logging.getLogger(__name__)
 
 
 class SupremeCourtS3Processor:
-    def __init__(self, s3_bucket, s3_prefix="", batch_size=5000, years_to_process=None):
+    def __init__(
+        self,
+        s3_bucket,
+        s3_prefix="",
+        batch_size=5000,
+        years_to_process=None,
+        indexed_only=False,
+    ):
         """
         Initialize the Supreme Court Metadata Processor with S3 for both input and output
 
@@ -34,6 +42,7 @@ class SupremeCourtS3Processor:
         self.record_count = 0
         self.batch_size = batch_size
         self.years_to_process = set(years_to_process) if years_to_process else None
+        self.indexed_only = indexed_only
 
         # Initialize S3 client
         self.s3 = boto3.client("s3")  # Use default credentials
@@ -103,7 +112,10 @@ class SupremeCourtS3Processor:
 
                                 # Try to determine year from metadata if possible
                                 metadata_year = (
-                                    self._extract_year_from_metadata(metadata) or year
+                                    year
+                                    if self.indexed_only
+                                    else self._extract_year_from_metadata(metadata)
+                                    or year
                                 )
                                 processed = self.process_metadata(
                                     metadata, metadata_year
@@ -111,7 +123,13 @@ class SupremeCourtS3Processor:
 
                                 if processed:
                                     record_buffer.append(processed)
+                                elif self.indexed_only:
+                                    logger.error(
+                                        "Could not process metadata member in %s",
+                                        s3_key,
+                                    )
 
+                                if processed:
                                     # Write batch if buffer is full
                                     if len(record_buffer) >= self.batch_size:
                                         self.write_records_to_s3(
@@ -159,6 +177,25 @@ class SupremeCourtS3Processor:
 
     def get_all_s3_sources(self):
         """Get all source files (TAR archives and JSON files) from S3."""
+        if self.indexed_only:
+            if not self.years_to_process:
+                raise ValueError("Indexed refresh requires explicit years")
+            sources = []
+            for year in sorted(self.years_to_process):
+                prefix = f"metadata/tar/year={year}/"
+                index = self.read_s3_json(prefix + "metadata.index.json")
+                if index is None or "parts" not in index:
+                    raise RuntimeError(f"Missing or invalid V2 index for {year}")
+                names = [part["name"] for part in index["parts"]]
+                if len(names) != len(set(names)) or any(
+                    "/" in name or not name.endswith(".tar") for name in names
+                ):
+                    raise RuntimeError(f"Invalid archive names for {year}")
+                if index.get("files") and "metadata.tar" not in names:
+                    names.insert(0, "metadata.tar")
+                sources.extend((prefix + name, year) for name in names)
+            return sources
+
         # Check for TAR archives in the new path structure first
         tar_files = []
 
@@ -272,9 +309,14 @@ class SupremeCourtS3Processor:
         s3_key = f"metadata/parquet/year={year}/metadata.parquet"
 
         # Check if a file already exists and merge if so
+        existing_confirmed = False
+        condition = {"IfNoneMatch": "*"}
         try:
             # If the file exists, we need to merge with it
-            self.s3.head_object(Bucket=self.s3_bucket, Key=s3_key)
+            head = self.s3.head_object(Bucket=self.s3_bucket, Key=s3_key)
+            existing_confirmed = True
+            if self.indexed_only:
+                condition = {"IfMatch": head["ETag"]}
 
             # Download existing file
             with tempfile.NamedTemporaryFile(
@@ -283,7 +325,17 @@ class SupremeCourtS3Processor:
                 existing_path = existing_file.name
 
             try:
-                self.s3.download_file(self.s3_bucket, s3_key, existing_path)
+                if self.indexed_only:
+                    response = self.s3.get_object(
+                        Bucket=self.s3_bucket, Key=s3_key, **condition
+                    )
+                    try:
+                        with open(existing_path, "wb") as stream:
+                            stream.write(response["Body"].read())
+                    finally:
+                        response["Body"].close()
+                else:
+                    self.s3.download_file(self.s3_bucket, s3_key, existing_path)
                 existing_df = pd.read_parquet(existing_path)
 
                 # Merge files
@@ -306,9 +358,15 @@ class SupremeCourtS3Processor:
                         os.unlink(existing_path)
                 except Exception as e:
                     logger.debug(f"Could not delete temp file {existing_path}: {e}")
-        except Exception as e:
-            # File doesn't exist or error downloading, no need to merge
-            logger.debug(f"No existing parquet to merge for year {year}: {e}")
+        except ClientError as e:
+            # Only a genuinely absent object permits an initial write.
+            if existing_confirmed or e.response.get("Error", {}).get("Code") not in (
+                "404",
+                "NoSuchKey",
+                "NotFound",
+            ):
+                raise
+            logger.debug("No existing parquet to merge for year %s", year)
 
         # Write to temp parquet file and upload
         with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as tmp_file:
@@ -318,7 +376,13 @@ class SupremeCourtS3Processor:
             df.to_parquet(tmp_path, compression="snappy", index=False)
 
             # Upload file to S3
-            self.s3.upload_file(tmp_path, self.s3_bucket, s3_key)
+            if self.indexed_only:
+                with open(tmp_path, "rb") as body:
+                    self.s3.put_object(
+                        Bucket=self.s3_bucket, Key=s3_key, Body=body, **condition
+                    )
+            else:
+                self.s3.upload_file(tmp_path, self.s3_bucket, s3_key)
             logger.info(f"Uploaded {len(df)} records for year {year} to S3")
         finally:
             # Clean up temp file

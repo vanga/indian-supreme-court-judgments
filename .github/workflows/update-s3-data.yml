@@ -5,6 +5,11 @@ on:
   schedule:
     - cron: "30 16 * * *" # Runs at 10:30 PM IST every day
 
+# Serialize all dataset publishers, including manual fills and refreshes.
+concurrency:
+  group: sc-s3-publisher
+  cancel-in-progress: false
+
 env:
   AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
 

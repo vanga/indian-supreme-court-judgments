@@ -137,3 +137,27 @@ See the AWS [tutorials](./opendata/tutorials/README.md) for more detailed exampl
 - `source .venv/bin/activate`
 - `python3 download.py`
 - VS Code extensions: `Python`, `Pylance`, `ruff`
+
+### Monthly refresh (maintainers)
+
+The daily sync retains its incremental lookback. The monthly workflow additionally
+rechecks January 1 of the previous calendar year through today (India time) to
+catch judgments that appear much later than their decision date. It uses the
+existing explicit refresh command and does not increase scraper concurrency or
+change its request sleeps. The daily, fill and monthly workflows share a
+publisher concurrency group; do not run a separate local publisher concurrently.
+
+For a manual reconciliation, use the workflow's two inclusive date inputs or
+run the same command from a clean local checkout with authorized publishing
+credentials:
+
+```sh
+uv run python scripts/monthly_refresh.py --start-date 2025-01-01 --end-date 2026-12-29
+```
+
+Omit both inputs to use the rolling calendar-year window. The wrapper splits
+ranges at each year boundary to keep archive partitions correct. Existing
+indexed members are skipped; metadata is reconciled from the indexed tar parts
+even on a repeat refresh, to recover from an interrupted metadata update.
+Failures mark the run unsuccessful; completed uploads may already have occurred,
+so inspect the logs and rerun the affected range after resolving the failure.

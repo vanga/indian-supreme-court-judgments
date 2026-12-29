@@ -14,6 +14,7 @@ import logging
 import tarfile
 import threading
 import time
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -208,11 +209,14 @@ class S3ArchiveManager:
         max_archive_size: int = MAX_ARCHIVE_SIZE,
         local_only: bool = False,
         upload_individual_objects: bool = True,
+        conditional_publication: bool = False,
     ):
         self.s3_bucket = s3_bucket
         self.s3_prefix = s3_prefix
         self.local_dir = Path(local_dir)
         self.local_only = local_only
+        self.conditional_publication = conditional_publication
+        self.index_etags = {}
         self.upload_individual_objects = upload_individual_objects and not local_only
         self.s3 = None if local_only else boto3.client("s3")
         self.max_archive_size = max_archive_size
@@ -323,7 +327,11 @@ class S3ArchiveManager:
         try:
             response = self.s3.get_object(Bucket=self.s3_bucket, Key=index_key)
             data = json.loads(response["Body"].read().decode("utf-8"))
+            self.index_etags[(year, archive_type)] = response["ETag"]
 
+            # A malformed payload must not be interpreted as an empty index.
+            if not isinstance(data, dict) or not ("parts" in data or "files" in data):
+                raise ValueError("Malformed archive index")
             # Convert to IndexFileV2 format
             index = IndexFileV2.from_dict(data)
             index.year = year
@@ -333,6 +341,7 @@ class S3ArchiveManager:
         except self.s3.exceptions.ClientError as e:
             if "NoSuchKey" in str(e) or "404" in str(e):
                 # Create new empty index
+                self.index_etags[(year, archive_type)] = None
                 now = ist_now_iso()
                 return IndexFileV2(
                     year=year,
@@ -346,20 +355,10 @@ class S3ArchiveManager:
                     files=[],
                 )
             raise
-        except Exception as e:
-            logger.error(f"Error loading index from S3: {e}")
-            now = ist_now_iso()
-            return IndexFileV2(
-                year=year,
-                archive_type=archive_type,
-                file_count=0,
-                total_size=0,
-                total_size_human="0 B",
-                created_at=now,
-                updated_at=now,
-                parts=[],
-                files=[],
-            )
+        except Exception:
+            # A corrupt/unreadable index is not an empty partition.
+            logger.exception("Error loading index from S3")
+            raise
 
     def _download_main_archive_if_exists(
         self, year: int, archive_type: str
@@ -414,6 +413,13 @@ class S3ArchiveManager:
                 self.indexes[key] = self._load_index_from_s3(year, archive_type)
 
             index = self.indexes[key]
+
+            # Refresh is append-only: never download and rewrite an existing
+            # published main tar. New parts remain addressable through V2.
+            if self.conditional_publication:
+                return self._create_new_part(
+                    year, archive_type, is_first=not index.parts and not index.files
+                )
 
             # Determine if we should try to work with the main archive
             # Only work with main archive if index shows it exists (has a part named {archive_type}.tar)
@@ -470,6 +476,8 @@ class S3ArchiveManager:
         """
         key = (year, archive_type)
         year_dir = self.local_dir / str(year)
+        if self.conditional_publication:
+            year_dir = year_dir / archive_type
         year_dir.mkdir(parents=True, exist_ok=True)
 
         ext = self._get_archive_extension(archive_type)
@@ -494,7 +502,8 @@ class S3ArchiveManager:
             ts = datetime.fromisoformat(now_iso.replace("Z", "+00:00")).strftime(
                 "%Y%m%dT%H%M%S"
             )
-            archive_name = f"part-{ts}{ext}"
+            suffix = f"-{uuid.uuid4().hex[:12]}" if self.conditional_publication else ""
+            archive_name = f"part-{ts}{suffix}{ext}"
             logger.info(
                 f"Creating new archive part: {archive_name} (index has {len(index.parts)} existing parts)"
             )
@@ -525,6 +534,8 @@ class S3ArchiveManager:
 
         local_path = self.archive_paths.get(key)
         if not local_path or not local_path.exists():
+            if self.conditional_publication:
+                raise RuntimeError("Refresh archive path missing before finalization")
             return
 
         # Record this part info
@@ -574,7 +585,13 @@ class S3ArchiveManager:
         logger.info(
             f"\x1b[36mUploading {part_name} ({part_info['size_human']}) for year {year}...\x1b[0m"
         )
-        self.s3.upload_file(str(local_path), self.s3_bucket, s3_key)
+        if self.conditional_publication:
+            with open(local_path, "rb") as body:
+                self.s3.put_object(
+                    Bucket=self.s3_bucket, Key=s3_key, Body=body, IfNoneMatch="*"
+                )
+        else:
+            self.s3.upload_file(str(local_path), self.s3_bucket, s3_key)
         logger.info(f"\x1b[32m✓ Uploaded {part_name}\x1b[0m")
 
         # Get or create index
@@ -628,9 +645,23 @@ class S3ArchiveManager:
                     Key=s3_key,
                     Body=data,
                     ContentType=self._get_content_type(archive_type),
+                    **({"IfNoneMatch": "*"} if self.conditional_publication else {}),
                 )
                 return True
             except Exception as e:
+                if self.conditional_publication and getattr(e, "response", {}).get(
+                    "Error", {}
+                ).get("Code") in ("PreconditionFailed", "412"):
+                    # A separate publisher or interrupted prior run already wrote
+                    # this loose object. Do not overwrite it; verify exact bytes.
+                    existing = self.s3.get_object(Bucket=self.s3_bucket, Key=s3_key)
+                    try:
+                        if existing["Body"].read() == data:
+                            return True
+                    finally:
+                        existing["Body"].close()
+                    logger.error("Existing loose object differs: %s", s3_key)
+                    return False
                 if attempt < INDIVIDUAL_UPLOAD_RETRIES:
                     wait = 2**attempt
                     logger.warning(
@@ -676,6 +707,14 @@ class S3ArchiveManager:
                 )
                 return
 
+            # In guarded refresh, validate/publish the loose object first.
+            # Conflicting existing bytes must never be linked into a new tar.
+            if self.conditional_publication:
+                if not self._upload_individual_object(
+                    year, archive_type, filename, data
+                ):
+                    raise RuntimeError("Refresh loose object could not be verified")
+
             archive = self.get_archive(year, archive_type)
 
             # Create TarInfo and add file
@@ -692,7 +731,7 @@ class S3ArchiveManager:
             # Track newly added files for summary
             if filename not in self.new_files_added[year][archive_type]:
                 self.new_files_added[year][archive_type].append(filename)
-            should_upload_individual = True
+            should_upload_individual = not self.conditional_publication
 
         if should_upload_individual:
             self._upload_individual_object(year, archive_type, filename, data)
@@ -816,7 +855,19 @@ class S3ArchiveManager:
 
         # Upload to S3
         logger.info(f"\x1b[36mUploading {index_name} for year {year}...\x1b[0m")
-        self.s3.upload_file(str(index_local_path), self.s3_bucket, index_s3_key)
+        if self.conditional_publication:
+            etag = self.index_etags[(year, archive_type)]
+            guard = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
+            response = self.s3.put_object(
+                Bucket=self.s3_bucket,
+                Key=index_s3_key,
+                Body=index_local_path.read_bytes(),
+                ContentType="application/json",
+                **guard,
+            )
+            self.index_etags[(year, archive_type)] = response["ETag"]
+        else:
+            self.s3.upload_file(str(index_local_path), self.s3_bucket, index_s3_key)
 
     def get_yearly_changes(self, year):
         """Return a summary of new files added for a particular year."""

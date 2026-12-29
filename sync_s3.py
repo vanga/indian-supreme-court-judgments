@@ -223,7 +223,9 @@ def run_downloader(start_date, end_date, archive_manager=None):
     )
 
 
-def process_changed_years_to_parquet(s3_bucket, s3_prefix, start_year, end_year):
+def process_changed_years_to_parquet(
+    s3_bucket, s3_prefix, start_year, end_year, max_workers=None, indexed_only=False
+):
     """Regenerate parquet metadata for the years touched by an S3 run."""
     from process_metadata import SupremeCourtS3Processor
 
@@ -235,9 +237,12 @@ def process_changed_years_to_parquet(s3_bucket, s3_prefix, start_year, end_year)
         s3_prefix=s3_prefix,
         batch_size=10000,
         years_to_process=years_to_process,
+        indexed_only=indexed_only,
     )
 
-    processed_years, total_records = processor.process_bucket_metadata()
+    processed_years, total_records = processor.process_bucket_metadata(
+        max_workers=max_workers
+    )
 
     if total_records > 0:
         logger.info(f"✅ Successfully processed {total_records} records to parquet")
@@ -272,48 +277,74 @@ def run_sync_s3_refresh(
     if end_dt < start_dt:
         raise ValueError("--end_date must be on or after --start_date")
 
-    all_changes = {}
-    logger.info(
-        f"🔁 Refreshing explicit S3 range {start_dt} to {end_dt} "
-        "(ignoring incremental cursor)"
-    )
-
-    with S3ArchiveManager(
-        s3_bucket, s3_prefix, local_dir, immediate_upload=True
-    ) as archive_manager:
-        run(
-            start_date=start_date,
-            end_date=end_date,
-            day_step=day_step,
-            max_workers=max_workers,
-            package_on_startup=False,
-            archive_manager=archive_manager,
-        )
-        all_changes = archive_manager.get_all_changes()
-
-    if all_changes:
-        logger.info("\n📊 Refresh Summary:")
-        logger.info(f"  Date range: {start_dt} to {end_dt}")
-        for year, archives in all_changes.items():
-            logger.info(f"  Year {year}:")
-            for archive_type, files in archives.items():
-                logger.info(f"    {archive_type}: {len(files)} files")
-
-        logger.info("🔄 Processing refreshed metadata to parquet format...")
-        try:
-            process_changed_years_to_parquet(
-                s3_bucket, s3_prefix, start_dt.year, end_dt.year
+    # Existing scraper/processor catches and logs failures (including worker
+    # failures). Treat those as an incomplete refresh, not a successful no-op.
+    errors = _RefreshErrors()
+    root = logging.getLogger()
+    root.addHandler(errors)
+    try:
+        logger.info("Refreshing explicit S3 range %s to %s", start_dt, end_dt)
+        with S3ArchiveManager(
+            s3_bucket,
+            s3_prefix,
+            local_dir,
+            immediate_upload=True,
+            conditional_publication=True,
+        ) as archive_manager:
+            run(
+                start_date=start_date,
+                end_date=end_date,
+                day_step=day_step,
+                max_workers=max_workers,
+                package_on_startup=False,
+                archive_manager=archive_manager,
             )
-        except Exception as e:
-            logger.error(f"❌ Error processing metadata to parquet: {e}")
-            import traceback
+            all_changes = archive_manager.get_all_changes()
 
-            traceback.print_exc()
-    else:
-        logger.info("No new data found during explicit refresh")
+        if errors.count:
+            raise RuntimeError(f"Refresh incomplete: {errors.count} logged errors")
 
-    cleanup_local_dir(local_dir)
-    return bool(all_changes)
+        # Serial Parquet merging avoids competing read/merge/write operations.
+        # Repeat even without new PDFs: an earlier run may have uploaded the
+        # archive successfully but failed while updating Parquet.
+        processed_years, total_records = process_changed_years_to_parquet(
+            s3_bucket,
+            s3_prefix,
+            start_dt.year,
+            end_dt.year,
+            max_workers=1,
+            indexed_only=True,
+        )
+        if not total_records or not set(
+            map(str, range(start_dt.year, end_dt.year + 1))
+        ).issubset(processed_years):
+            raise RuntimeError(
+                "Refresh metadata processing did not cover every requested year"
+            )
+        if errors.count:
+            raise RuntimeError(f"Refresh incomplete: {errors.count} logged errors")
+        for year, archives in all_changes.items():
+            for archive_type, files in archives.items():
+                logger.info(
+                    "Refresh additions %s/%s: %s", year, archive_type, len(files)
+                )
+        if not all_changes:
+            logger.info("No new indexed files found during explicit refresh")
+        cleanup_local_dir(local_dir)
+        return bool(all_changes)
+    finally:
+        root.removeHandler(errors)
+
+
+class _RefreshErrors(logging.Handler):
+    """Count existing ERROR logs across scraper worker threads."""
+
+    def __init__(self):
+        super().__init__(logging.ERROR)
+        self.count = 0
+
+    def emit(self, record):
+        self.count += 1
 
 
 def run_sync_s3(

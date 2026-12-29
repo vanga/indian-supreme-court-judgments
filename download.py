@@ -179,7 +179,11 @@ def get_date_ranges_to_process(start_date=None, end_date=None, day_step=30):
         current_date = start_date_dt
         while current_date <= end_date_dt:
             # Calculate range end, ensuring we don't exceed end_date_dt
-            range_end = min(current_date + timedelta(days=day_step - 1), end_date_dt)
+            range_end = min(
+                current_date + timedelta(days=day_step - 1),
+                end_date_dt,
+                datetime(current_date.year, 12, 31),
+            )
             yield (current_date.strftime("%Y-%m-%d"), range_end.strftime("%Y-%m-%d"))
             # Move to next day after range_end
             current_date = range_end + timedelta(days=1)
@@ -374,20 +378,23 @@ class Downloader:
 
     def _results_exist_in_search_response(self, res_dict):
         results_exist = (
-            "reportrow" in res_dict
-            and "aaData" in res_dict["reportrow"]
+            isinstance(res_dict.get("reportrow"), dict)
+            and isinstance(res_dict["reportrow"].get("aaData"), list)
             and len(res_dict["reportrow"]["aaData"]) > 0
         )
         if results_exist:
             no_of_results = len(res_dict["reportrow"]["aaData"])
             logger.info(f"Found {no_of_results} results for task: {self.task}")
-        elif "reportrow" in res_dict:
+        elif (
+            isinstance(res_dict.get("reportrow"), dict)
+            and res_dict["reportrow"].get("aaData") == []
+        ):
             # Valid response with zero rows: expected when no judgments are
             # available for this date yet (e.g. recent dates during upload lag).
             logger.info(f"No results for task: {self.task}")
         else:
             # Unexpected response shape (e.g. error/session page) - keep detail.
-            logger.warning(
+            logger.error(
                 f"Unexpected search response for task {self.task}; "
                 f"keys={list(res_dict.keys())}; "
                 f"body={str(res_dict)[:800]}"
@@ -870,8 +877,16 @@ class Downloader:
         # Validate response
         no_of_bytes = len(pdf_response.content)
         if no_of_bytes == 0 or no_of_bytes == 315:  # Empty or 404 response
+            logger.error("Empty or placeholder PDF response for task %s", self.task)
             return None
 
+        if (
+            pdf_response.status_code != 200
+            or not pdf_response.content.startswith(b"%PDF-")
+            or b"%%EOF" not in pdf_response.content[-4096:]
+        ):
+            logger.error("Invalid or incomplete PDF response for task %s", self.task)
+            return None
         return pdf_response.content
 
     def get_pdf_filename(self, path, lang_code):
